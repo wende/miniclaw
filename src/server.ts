@@ -34,7 +34,8 @@ const DEFAULT_MAX_BUFFERED_BYTES = 52_428_800;     // 50 MB per §7
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 10_000;       // §7
 const DEFAULT_DEDUPE_TTL_MS = 300_000;             // 5 min per §7
 const DEFAULT_DEDUPE_MAX = 1_000;                  // §7
-const SESSION_LABEL_MAX_LENGTH = 64;               // §7
+const DEFAULT_SESSION_IDLE_TTL_MS = 24 * 60 * 60 * 1000; // 24 h
+const DEFAULT_MAX_SESSIONS = 500;
 
 // ── Connection State ─────────────────────────────────────────────────────────
 
@@ -800,14 +801,8 @@ export class MiniClawServer {
       this.broadcastPresence();
     }
 
-    // Clean up session data so memory doesn't grow unboundedly.
-    // Each connection gets a unique session key (rewritten by the proxy),
-    // so this is safe — the session is never shared across connections.
-    if (ws.data.sessionKey) {
-      this.chatHistory.delete(ws.data.sessionKey);
-      this.greetedSessions.delete(ws.data.sessionKey);
-      this.sessionMeta.delete(ws.data.sessionKey);
-    }
+    // Session history is keyed by a stable client-provided ID (via proxy).
+    // Do not delete on disconnect — idle sessions are purged periodically instead.
   }
 
   // ── Handshake (§2.3) ─────────────────────────────────────────────────────
@@ -1857,7 +1852,7 @@ export class MiniClawServer {
   }
 
   private startDedupeCleanup() {
-    // Periodically clean expired idempotency keys
+    // Periodically clean expired idempotency keys and idle chat sessions
     this.dedupeCleanupInterval = setInterval(() => {
       const now = Date.now();
       for (const [key, ts] of this.idempotencyKeys) {
@@ -1865,7 +1860,41 @@ export class MiniClawServer {
           this.idempotencyKeys.delete(key);
         }
       }
+      this.cleanupIdleSessions(now);
     }, this.config.dedupeTtlMs);
+  }
+
+  private cleanupIdleSessions(now: number) {
+    const idleCutoff = now - DEFAULT_SESSION_IDLE_TTL_MS;
+    const staleKeys: string[] = [];
+
+    for (const [key, meta] of this.sessionMeta) {
+      if (meta.lastActiveAt < idleCutoff) staleKeys.push(key);
+    }
+    for (const key of this.chatHistory.keys()) {
+      if (this.sessionMeta.has(key)) continue;
+      const history = this.chatHistory.get(key)!;
+      const lastActive = history[history.length - 1]?.timestamp ?? 0;
+      if (lastActive < idleCutoff) staleKeys.push(key);
+    }
+
+    for (const key of staleKeys) {
+      this.chatHistory.delete(key);
+      this.greetedSessions.delete(key);
+      this.sessionMeta.delete(key);
+    }
+
+    if (this.chatHistory.size <= DEFAULT_MAX_SESSIONS) return;
+
+    const ranked = [...this.sessionMeta.entries()]
+      .sort((a, b) => a[1].lastActiveAt - b[1].lastActiveAt);
+    const toEvict = this.chatHistory.size - DEFAULT_MAX_SESSIONS;
+    for (let i = 0; i < toEvict && i < ranked.length; i++) {
+      const key = ranked[i][0];
+      this.chatHistory.delete(key);
+      this.greetedSessions.delete(key);
+      this.sessionMeta.delete(key);
+    }
   }
 
   // ── Session Meta ──────────────────────────────────────────────────────────

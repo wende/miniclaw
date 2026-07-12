@@ -522,6 +522,41 @@ describe("chat", () => {
     ws.close();
   });
 
+  test("chat.history stamps the assistant message with its runId", async () => {
+    // Regression guard: clients match a stored assistant message to the copy
+    // they built from the live event:chat stream by runId. If history omits it,
+    // reasoning models that emit text during tool-call rounds render twice.
+    const srv = createServer();
+    const ws = connect(srv);
+    await handshake(ws);
+
+    sendReq(ws, "r1", "chat.send", {
+      sessionKey: "main",
+      message: "test message",
+      idempotencyKey: "idem-hist-runid-1",
+    });
+    const ack = await waitForMessage(ws);
+    const runId = (ack.payload as any).runId as string;
+    expect(runId).toMatch(/^run_/);
+
+    await collectUntil(
+      ws,
+      (m) =>
+        m.type === "event" &&
+        m.event === "chat" &&
+        (m.payload as any).state === "final"
+    );
+
+    sendReq(ws, "r2", "chat.history", { sessionKey: "main" });
+    const histRes = await waitForMessage(ws);
+    const messages = (histRes.payload as any).messages;
+    const assistant = messages.find((m: any) => m.role === "assistant");
+
+    expect(assistant.runId).toBe(runId);
+
+    ws.close();
+  });
+
   test("chat.send missing params returns error", async () => {
     const srv = createServer();
     const ws = connect(srv);

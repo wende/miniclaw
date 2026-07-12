@@ -75,6 +75,12 @@ export interface HistoryEntry {
   stopReason?: string;
   model?: string;
   provider?: string;
+  // Stable per-run id, echoed into chat.history so clients can match a stored
+  // assistant message to the copy they built from the live event:chat stream
+  // (which carries the same runId). Without it, clients fall back to fragile
+  // text/timestamp matching, which fails for reasoning models that emit text
+  // during intermediate tool-call rounds — producing duplicate messages.
+  runId?: string;
 }
 
 // ── Resolved Config ──────────────────────────────────────────────────────────
@@ -1088,6 +1094,7 @@ export class MiniClawServer {
       }));
       this.appendHistory(p.sessionKey, {
         role: "assistant",
+        runId: greetingRunId,
         content: [{ type: "text", text: this.config.greeting }],
         timestamp: ts,
         stopReason: "greeting",
@@ -1756,6 +1763,7 @@ export class MiniClawServer {
       // Store in history
       this.appendHistory(run.sessionKey, {
         role: "assistant",
+        runId: run.runId,
         content: contentParts,
         timestamp: Date.now(),
         stopReason: run.stopReason ?? "end_turn",

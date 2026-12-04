@@ -200,6 +200,22 @@ function accumulateToolCalls(
   }
 }
 
+// Models sometimes stream tool-call arguments that aren't valid JSON (empty,
+// truncated, or not an object). Echoing them back verbatim makes strict
+// OpenAI-compatible APIs reject the follow-up request, so parse once and send
+// back the parsed object instead.
+export function parseToolArguments(raw: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // fall through
+  }
+  return {};
+}
+
 // ── Main Handler ────────────────────────────────────────────────────────────
 
 export function createOpenAICompatHandler(
@@ -302,29 +318,25 @@ export function createOpenAICompatHandler(
       const toolCalls = Array.from(toolCallAccumulator.values());
 
       if (toolCalls.length > 0) {
+        const parsedArgs = toolCalls.map((tc) => parseToolArguments(tc.arguments));
+
         // Build the assistant message with tool_calls for conversation history
         const assistantMsg: OpenAIMessage = {
           role: "assistant",
           content: fullContent || null,
-          tool_calls: toolCalls.map((tc) => ({
+          tool_calls: toolCalls.map((tc, i) => ({
             id: tc.id,
             type: "function" as const,
-            function: { name: tc.name, arguments: tc.arguments },
+            function: { name: tc.name, arguments: JSON.stringify(parsedArgs[i]) },
           })),
         };
         messages.push(assistantMsg);
 
-        for (const tc of toolCalls) {
+        for (const [i, tc] of toolCalls.entries()) {
           toolCallCounter++;
           const toolCallId = tc.id || `tc_${run.runId}_${toolCallCounter}`;
           const name = tc.name;
-
-          let args: Record<string, unknown>;
-          try {
-            args = JSON.parse(tc.arguments);
-          } catch {
-            args = {};
-          }
+          const args = parsedArgs[i] ?? {};
 
           // Emit tool start
           server.emitAgentEvent(run, "tool", {
